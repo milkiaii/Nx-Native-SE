@@ -1,0 +1,35 @@
+name: ot2 patch compile check
+on:
+  workflow_dispatch:
+jobs:
+  check:
+    runs-on: macos-26
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: me
+      - uses: actions/checkout@v4
+        with:
+          repository: leeashine/ot2-mobile
+          ref: 8e2cf3e58bd821781c1489c2bf109817fed8548a
+          path: ot2
+      - name: Apply the patch from build.yml and compile hle_svc.c for iOS
+        run: |
+          set -euo pipefail
+          cd ot2
+          python3 -I - <<'PY'
+          import textwrap
+          s = open('../me/.github/workflows/build.yml').read()
+          i = s.index("python3 - <<'OT2'\n") + len("python3 - <<'OT2'\n")
+          j = s.index("\n          OT2\n", i)
+          open('../patch.py', 'w').write(textwrap.dedent(s[i:j + 1]))
+          PY
+          python3 ../patch.py
+          cd dm/host
+          python3 ../games/game.py header 01002B30028F6000 /tmp/dm_game.h
+          mkdir -p gen/01002B30028F6000 && cp /tmp/dm_game.h gen/01002B30028F6000/
+          make -n -B dmhost GAME=01002B30028F6000 | grep -m1 'hle_svc.c' > /tmp/cmd.txt
+          FLAGS=$(tr ' ' '\n' < /tmp/cmd.txt | grep -E '^-(D|I|include|f|std)|\.h$' | tr '\n' ' ')
+          echo "$FLAGS"
+          xcrun -sdk iphoneos clang -fsyntax-only -arch arm64 -miphoneos-version-min=18.0 $FLAGS hle_svc.c

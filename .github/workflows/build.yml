@@ -12,6 +12,7 @@ on:
         options:
           - "iPhone 15 or older (BC fallback)"
           - "iPhone 15 Pro/Pro Max or newer (standard)"
+          - "iPhone 15 or older (ot2 Metal 3, experimental)"
       profile_id:
         description: "Optional nxnative profile ID override (leave blank for automatic detection)"
         required: false
@@ -479,6 +480,49 @@ jobs:
           PY
           git diff --stat
 
+      - name: Checkout ot2-mobile (classic Metal NVN backend)
+        if: inputs.device == 'iPhone 15 or older (ot2 Metal 3, experimental)'
+        uses: actions/checkout@v4
+        with:
+          repository: leeashine/ot2-mobile
+          ref: 8e2cf3e58bd821781c1489c2bf109817fed8548a
+
+      - name: Patch ot2 host for small address space
+        if: inputs.device == 'iPhone 15 or older (ot2 Metal 3, experimental)'
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'OT2'
+          from pathlib import Path
+          p = Path("dm/host/hle_svc.c")
+          s = p.read_text(encoding="utf-8")
+
+          def sub(old, new):
+              global s
+              assert s.count(old) == 1, ("patch anchor not found", old)
+              s = s.replace(old, new)
+
+          # reservation size and application pool become variables that mem_init can shrink
+          sub("#define RESERVE DM_GAME_MEM_RESERVE", "static uint64_t g_reserve_size = DM_GAME_MEM_RESERVE; static uint64_t g_app_pool = DM_GAME_APP_POOL;\nstatic size_t big_bss_bytes(void);\n#define RESERVE g_reserve_size")
+          sub("    g_as = mmap(NULL, RESERVE, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);\n", """    const uint64_t floor_reserve = 0x10000000 + (uint64_t)DM_GAME_MEM_ALIAS + DM_GAME_MEM_STACK + 0x20000000;
+              while ((g_as = mmap(NULL, g_reserve_size, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0)) == MAP_FAILED && g_reserve_size >= floor_reserve + 0x4000000) {
+                  LOG("reserve guest AS %#llx failed (errno %d)", (unsigned long long)g_reserve_size, errno);
+                  g_reserve_size -= 0x4000000;
+              }
+          """)
+          sub("g_heap_cap  = RESERVE - (size_t)(g_heap - g_as);\n", """g_heap_cap  = RESERVE - (size_t)(g_heap - g_as);
+              if (g_reserve_size < DM_GAME_MEM_RESERVE) {
+                  uint64_t fit = g_heap_cap + DM_GAME_MEM_USED + big_bss_bytes();
+                  if (fit < g_app_pool) g_app_pool = fit;
+                  LOG("guest AS reduced to %#llx, application pool %#llx, heap region %#zx", (unsigned long long)g_reserve_size, (unsigned long long)g_app_pool, g_heap_cap);
+              }
+          """)
+          sub("#define APP_POOL DM_GAME_APP_POOL", "#define APP_POOL g_app_pool")
+          p.write_text(s, encoding="utf-8")
+          print("ot2 host patched")
+          OT2
+          git diff --stat
+
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
@@ -889,7 +933,7 @@ jobs:
             "$GAME_DIR" \
             -k "$WORK/prod.keys" \
             -o "$OUTPUT" \
-            ${{ inputs.slim && '--romfs separate' || '' }}
+            ${{ inputs.slim && inputs.device != 'iPhone 15 or older (ot2 Metal 3, experimental)' && '--romfs separate' || '' }}
  
           if [[ ! -s "$OUTPUT" ]]; then
             echo "::error::IPA build did not produce an output file."
@@ -903,13 +947,13 @@ jobs:
         if: success()
         uses: actions/upload-artifact@v4
         with:
-          name: NxNative-IPA-${{ inputs.device == 'iPhone 15 or older (BC fallback)' && 'BC-Fallback' || 'Standard' }}
+          name: NxNative-IPA-${{ inputs.device == 'iPhone 15 or older (BC fallback)' && 'BC-Fallback' || inputs.device == 'iPhone 15 or older (ot2 Metal 3, experimental)' && 'OT2-Metal3' || 'Standard' }}
           path: ${{ runner.temp }}/NxNative.ipa
           if-no-files-found: error
           retention-days: 7
  
       - name: Upload RomFS image (slim only)
-        if: success() && inputs.slim
+        if: success() && inputs.slim && inputs.device != 'iPhone 15 or older (ot2 Metal 3, experimental)'
         uses: actions/upload-artifact@v4
         with:
           name: RomFS-Image
